@@ -4,10 +4,11 @@ An [opencode](https://github.com/opencode-ai/opencode) plugin that auto-discover
 
 ## Features
 
-- **Auto-discovery** — fetches available models from llama-swap's `/v1/models` endpoint and registers them as opencode models
-- **Context limit parsing** — extracts context window sizes from llama-swap metadata (per-slot limits, training context, configured values)
-- **Capability mapping** — maps llama-swap flags (`multimodal`, `thinking`, `tool_calling`) to opencode capabilities (`attachment`, `reasoning`, `tool_call`)
-- **Runtime tools** — list models, check loaded status, and unload models to free VRAM
+- **Auto-discovery** — fetches available models from llama-swap's `/v1/models` endpoint and registers them as opencode models (models, aliases, selectors and peers)
+- **Context limits** — uses the `context_length` / `context_window` that llama-swap reports per model (set via `capabilities.context` in the llama-swap config, or auto-discovered from the loaded model), falling back to 32768
+- **Capability mapping** — maps llama-swap capability flags (`vision`, `function_calling`, plus a manual `metadata.thinking` flag) to opencode capabilities (`attachment`, `tool_call`, `reasoning`)
+- **Load status** — the model list tool shows which models are currently loaded (`status.value` from `/v1/models`, cross-checked against `/running`)
+- **API key support** — sends `Authorization: Bearer <key>` when an API key is configured, for llama-swap instances with auth enabled
 - **Graceful fallback** — network errors at startup are logged but don't block opencode
 
 ## Requirements
@@ -36,9 +37,14 @@ An [opencode](https://github.com/opencode-ai/opencode) plugin that auto-discover
 
 ## Configuration
 
+Settings are read from environment variables. As a convenience, a `.env` file
+next to `llamaswap.ts` is loaded automatically (real environment variables take
+precedence), so you can keep your URL and API key there.
+
 | Environment Variable | Default | Description |
 |---------------------|---------|-------------|
-| `LLAMASWAP_URL` | `http://localhost:8090` | Base URL of your llama-swap instance |
+| `LLAMASWAP_URL` (or `LLAMA_SWAP_URL`) | `http://localhost:8090` | Base URL of your llama-swap instance, with or without the `/v1` suffix |
+| `LLAMASWAP_API_KEY` (or `LLAMA_SWAP_API_KEY`) | — | API key sent as `Authorization: Bearer <key>` (needed when the instance has auth enabled) |
 | `LLAMASWAP_PROVIDER` | `llama.cpp` | opencode provider name to register models under |
 
 ## Tools
@@ -47,8 +53,8 @@ The plugin registers three tools available during opencode sessions:
 
 | Tool | Description |
 |------|-------------|
-| `llamaswap_models` | List all available models with metadata (size, quantization, context, backend, capabilities) |
-| `llamaswap_status` | Show currently loaded/running models |
+| `llamaswap_models` | List all models with load status (loaded/unloaded), context length and capabilities |
+| `llamaswap_status` | Show currently running models with state (`starting`/`ready`/`stopping`) and TTL |
 | `llamaswap_unload` | Unload the current model to free VRAM |
 
 ## Architecture

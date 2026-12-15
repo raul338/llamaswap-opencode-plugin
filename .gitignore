@@ -1,3 +1,5 @@
 node_modules/
 lancedb/
 .claude/
+.env
+llama-swap/
