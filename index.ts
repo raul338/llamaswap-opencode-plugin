@@ -1,17 +1,21 @@
 /**
- * llama-swap Plugin for OpenCode
+ * llama-swap Plugin for OpenCode (V2)
  *
- * Auto-discovers models from a llama-swap instance and injects them into
- * the opencode provider config. Also provides tools for runtime model
+ * Auto-discovers models from a llama-swap instance and registers them as an
+ * opencode provider at startup. Also provides tools for runtime model
  * management (list, status, unload).
  *
  * Built against llama-swap's current API: /v1/models entries carry a
  * top-level context_length / context_window (set through the model's
  * `capabilities.context` or auto-discovered from the loaded model) and a
  * `status.value` field ("loaded" / "unloaded", omitted for peer models).
+ *
+ * V2 plugin shape: this directory IS the plugin (a local plugin directory
+ * without package.json; its root `index.ts` is the server part). OpenCode
+ * injects the `@opencode/plugin` SDK, so the runtime import below is safe.
  */
 
-import type { Plugin } from "@opencode-ai/plugin"
+import { Plugin, Provider, Model } from "@opencode/plugin"
 import { readFileSync } from "node:fs"
 
 const FETCH_TIMEOUT = 5000
@@ -131,10 +135,13 @@ function authHeaders(): Record<string, string> {
   return key ? { Authorization: `Bearer ${key}` } : {}
 }
 
-async function fetchJSON<T>(path: string): Promise<T> {
+async function fetchJSON<T>(
+  path: string,
+  signal?: AbortSignal,
+): Promise<T> {
   const resp = await fetch(`${validServerURL()}${path}`, {
     headers: authHeaders(),
-    signal: AbortSignal.timeout(FETCH_TIMEOUT),
+    signal: signal ?? AbortSignal.timeout(FETCH_TIMEOUT),
   })
   if (!resp.ok) {
     const body = (await resp.text().catch(() => "")).slice(0, 200)
@@ -170,15 +177,38 @@ function trueCapabilities(model: LlamaSwapModel): string[] {
     .map(([name]) => name)
 }
 
-function mapCapabilities(model: LlamaSwapModel): Record<string, boolean> {
-  const mapped: Record<string, boolean> = {}
+// V2 model capabilities: `tools` for function calling, `input`/`output`
+// modality lists (vision is an "image" input modality). There is no reasoning
+// capability in the V2 schema, so a manual `metadata.thinking` flag is not
+// mapped anywhere.
+function toCapabilities(model: LlamaSwapModel): {
+  tools: boolean
+  input: string[]
+  output: string[]
+} {
   const caps = model.capabilities || {}
   const inputs = model.architecture?.input_modalities || []
-  if (caps.vision === true || inputs.includes("image")) mapped.attachment = true
-  if (caps.function_calling === true) mapped.tool_call = true
-  // Reasoning is not auto-discovered: honor a manual metadata.thinking flag.
-  if (model.meta?.llamaswap?.thinking === true) mapped.reasoning = true
-  return mapped
+  const vision = caps.vision === true || inputs.includes("image")
+  return {
+    tools: caps.function_calling === true,
+    input: vision ? ["text", "image"] : ["text"],
+    output: ["text"],
+  }
+}
+
+function toModelInfo(
+  providerID: Provider.ID,
+  model: LlamaSwapModel,
+): Model.Info {
+  return {
+    ...Model.Info.default(providerID, Model.ID.make(model.id)),
+    name: model.name || model.id,
+    limit: {
+      context: parseContextLimit(model),
+      output: DEFAULT_OUTPUT_LIMIT,
+    },
+    capabilities: toCapabilities(model),
+  }
 }
 
 function describeModel(model: LlamaSwapModel): string {
@@ -206,90 +236,45 @@ function describeModel(model: LlamaSwapModel): string {
 
 // --- plugin ----------------------------------------------------------------
 
-export const LlamaSwapPlugin: Plugin = async () => {
-  loadDotEnv()
+export default Plugin.define({
+  id: "llamaswap",
+  async setup(ctx) {
+    loadDotEnv()
 
-  return {
-    config: async (config) => {
-      const provider = providerName()
-      try {
-        const data = await fetchJSON<{ data: LlamaSwapModel[] }>("/v1/models")
-
-        // Ensure provider section exists
-        if (!config.provider) config.provider = {}
-        if (!config.provider[provider]) config.provider[provider] = {}
-        if (!config.provider[provider].models)
-          config.provider[provider].models = {}
-
-        const prov = config.provider[provider]
-
-        // Models under a provider without an endpoint fail with
-        // `"undefined/chat/completions" cannot be parsed as a URL`, so fill in
-        // the connection from the environment. Anything defined by hand wins.
-        if (!prov.npm) prov.npm = "@ai-sdk/openai-compatible"
-        if (!prov.options) prov.options = {}
-        if (!prov.options.baseURL) prov.options.baseURL = `${serverURL()}/v1`
-        const apiKey = envFirst("LLAMASWAP_API_KEY", "LLAMA_SWAP_API_KEY")
-        if (apiKey && !prov.options.apiKey) prov.options.apiKey = apiKey
-
-        const existingModels = prov.models!
-
-        let injected = 0
-        for (const model of data.data) {
-          // Skip models already manually defined (manual overrides win)
-          if (existingModels[model.id]) continue
-
-          const modelConfig: Record<string, unknown> = {
-            name: model.name || model.id,
-            limit: {
-              context: parseContextLimit(model),
-              output: DEFAULT_OUTPUT_LIMIT,
-            },
-          }
-
-          Object.assign(modelConfig, mapCapabilities(model))
-
-          existingModels[model.id] = modelConfig as any
-          injected++
-        }
-
-        console.log(
-          `[llamaswap] injected ${injected}/${data.data.length} models into provider "${provider}" from ${serverURL()}`,
-        )
-      } catch (err) {
-        console.error(
-          `[llamaswap] Failed to fetch models from ${serverURL()}: ${err}`,
-        )
-      }
-    },
-
-    tool: {
-      llamaswap_models: {
+    await ctx.tool.transform((editor) => {
+      editor.add({
+        name: "llamaswap_models",
         description:
           "List all models on the llama-swap server with load status, context length and capabilities",
-        args: {},
-        async execute() {
+        input: { type: "object", properties: {}, additionalProperties: false },
+        async execute(_input, context) {
           const data = await fetchJSON<{ data: LlamaSwapModel[] }>(
             "/v1/models",
+            context.signal,
           )
           const loaded = data.data.filter(
             (m) => m.status?.value === "loaded",
           ).length
           const lines = data.data.map(describeModel)
-          return `${data.data.length} models (${loaded} loaded):\n\n${lines.join("\n")}`
+          return {
+            content: `${data.data.length} models (${loaded} loaded):\n\n${lines.join("\n")}`,
+          }
         },
-      },
+      })
 
-      llamaswap_status: {
+      editor.add({
+        name: "llamaswap_status",
         description:
           "Show currently running/loaded models on the llama-swap server",
-        args: {},
-        async execute() {
+        input: { type: "object", properties: {}, additionalProperties: false },
+        async execute(_input, context) {
           const data = await fetchJSON<{ running: LlamaSwapRunningModel[] }>(
             "/running",
+            context.signal,
           )
           const list = data.running || []
-          if (list.length === 0) return "No models currently loaded."
+          if (list.length === 0)
+            return { content: "No models currently loaded." }
 
           const lines = list.map((r) => {
             const parts = [r.model]
@@ -299,25 +284,83 @@ export const LlamaSwapPlugin: Plugin = async () => {
             if (r.name) parts.push(`"${r.name}"`)
             return `- ${parts.join(" | ")}`
           })
-          return `${list.length} model(s) running:\n\n${lines.join("\n")}`
+          return {
+            content: `${list.length} model(s) running:\n\n${lines.join("\n")}`,
+          }
         },
-      },
+      })
 
-      llamaswap_unload: {
+      editor.add({
+        name: "llamaswap_unload",
         description:
           "Unload the current model from the llama-swap server to free VRAM",
-        args: {},
-        async execute() {
+        input: { type: "object", properties: {}, additionalProperties: false },
+        async execute(_input, context) {
           const resp = await fetch(`${validServerURL()}/unload`, {
             headers: authHeaders(),
-            signal: AbortSignal.timeout(FETCH_TIMEOUT),
+            signal: context.signal ?? AbortSignal.timeout(FETCH_TIMEOUT),
           })
-          if (resp.ok) {
-            return "Model unloaded successfully."
+          if (resp.ok) return { content: "Model unloaded successfully." }
+          return {
+            content: `Unload failed: HTTP ${resp.status} ${resp.statusText}`,
           }
-          return `Unload failed: HTTP ${resp.status} ${resp.statusText}`
         },
-      },
-    },
-  }
-}
+      })
+    })
+
+    // A deterministic config error (unparseable URL) throws on purpose: V2
+    // swallows plugin console output, while a failed setup surfaces the
+    // reason in the plugin status (TUI, `opencode api get /api/plugin`) and
+    // in the server log. Transient network errors stay graceful below.
+    validServerURL()
+
+    let data: { data: LlamaSwapModel[] }
+    try {
+      data = await fetchJSON<{ data: LlamaSwapModel[] }>("/v1/models")
+    } catch (err) {
+      console.error(
+        `[llamaswap] Failed to fetch models from ${serverURL()}: ${err}`,
+      )
+      return
+    }
+
+    await ctx.provider.transform((editor) => {
+      const providerID = Provider.ID.make(providerName())
+      const existing = editor.get(providerID)
+      const infos = data.data.map((model) => toModelInfo(providerID, model))
+
+      if (!existing) {
+        // Bootstrap the connection from the environment: a provider with
+        // models but no endpoint fails every request with
+        // `"undefined/chat/completions" cannot be parsed as a URL`.
+        const key = envFirst("LLAMASWAP_API_KEY", "LLAMA_SWAP_API_KEY")
+        editor.add({
+          info: {
+            ...Provider.Info.empty(providerID),
+            name: providerName(),
+            activation: "enabled",
+            package: "@opencode/ai/providers/openai-compatible",
+            settings: { baseURL: `${serverURL()}/v1` },
+            ...(key ? { headers: { Authorization: `Bearer ${key}` } } : {}),
+          },
+          models: infos,
+        })
+      } else {
+        // Manual provider definitions win: keep its settings untouched and
+        // only add the models it does not define yet.
+        const have = new Set(existing.models.keys())
+        const missing = infos.filter((info) => !have.has(info.id))
+        if (missing.length > 0) {
+          editor.models.set(providerID, [
+            ...existing.models.values(),
+            ...missing,
+          ])
+        }
+      }
+
+      console.log(
+        `[llamaswap] registered models under provider "${providerName()}" from ${serverURL()}`,
+      )
+    })
+  },
+})
