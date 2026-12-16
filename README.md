@@ -61,7 +61,7 @@ The plugin registers three tools available during opencode sessions:
 
 Single-file plugin (`llamaswap.ts`) with no runtime dependencies beyond bun's built-in `fetch`. Uses only `import type` from `@opencode-ai/plugin` since `file://` plugins don't get dependencies installed.
 
-The `config` hook runs at startup, fetching the model list and mutating the shared config object in-place. Models already defined in your config are skipped (manual overrides always win).
+The `config` hook runs at startup, fetching the model list and mutating the shared config object in-place. Models already defined in your config are skipped (manual overrides always win). It also fills in the provider's connection (`npm`, `options.baseURL`, `options.apiKey`) from the environment when those fields are missing, so a fresh clone works without defining the provider by hand.
 
 ## License
 

@@ -107,6 +107,21 @@ function serverURL(): string {
   return url.replace(/\/+$/, "").replace(/\/v1$/, "")
 }
 
+// Same as serverURL() but rejects values that are not parseable URLs (e.g. a
+// host without a scheme) with an actionable message instead of a raw
+// ERR_INVALID_URL coming out of fetch.
+function validServerURL(): string {
+  const url = serverURL()
+  try {
+    new URL(url)
+  } catch {
+    throw new Error(
+      `LLAMASWAP_URL is not a valid URL: "${url}" (include the http:// or https:// scheme)`,
+    )
+  }
+  return url
+}
+
 function providerName(): string {
   return envFirst("LLAMASWAP_PROVIDER") || "llama.cpp"
 }
@@ -117,7 +132,7 @@ function authHeaders(): Record<string, string> {
 }
 
 async function fetchJSON<T>(path: string): Promise<T> {
-  const resp = await fetch(`${serverURL()}${path}`, {
+  const resp = await fetch(`${validServerURL()}${path}`, {
     headers: authHeaders(),
     signal: AbortSignal.timeout(FETCH_TIMEOUT),
   })
@@ -206,7 +221,18 @@ export const LlamaSwapPlugin: Plugin = async () => {
         if (!config.provider[provider].models)
           config.provider[provider].models = {}
 
-        const existingModels = config.provider[provider].models!
+        const prov = config.provider[provider]
+
+        // Models under a provider without an endpoint fail with
+        // `"undefined/chat/completions" cannot be parsed as a URL`, so fill in
+        // the connection from the environment. Anything defined by hand wins.
+        if (!prov.npm) prov.npm = "@ai-sdk/openai-compatible"
+        if (!prov.options) prov.options = {}
+        if (!prov.options.baseURL) prov.options.baseURL = `${serverURL()}/v1`
+        const apiKey = envFirst("LLAMASWAP_API_KEY", "LLAMA_SWAP_API_KEY")
+        if (apiKey && !prov.options.apiKey) prov.options.apiKey = apiKey
+
+        const existingModels = prov.models!
 
         let injected = 0
         for (const model of data.data) {
@@ -282,7 +308,7 @@ export const LlamaSwapPlugin: Plugin = async () => {
           "Unload the current model from the llama-swap server to free VRAM",
         args: {},
         async execute() {
-          const resp = await fetch(`${serverURL()}/unload`, {
+          const resp = await fetch(`${validServerURL()}/unload`, {
             headers: authHeaders(),
             signal: AbortSignal.timeout(FETCH_TIMEOUT),
           })
