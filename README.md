@@ -10,7 +10,7 @@ An [opencode](https://opencode.ai) plugin (V2) that auto-discovers LLM models fr
 - **Capability mapping** — maps llama-swap capability flags (`vision`, `function_calling`) to V2 model capabilities (`tools`, `input`/`output` modalities)
 - **Load status** — the model list tool shows which models are currently loaded (`status.value` from `/v1/models`, cross-checked against `/running`)
 - **API key support** — sends `Authorization: Bearer <key>` when an API key is configured, for llama-swap instances with auth enabled
-- **Graceful fallback** — network errors at startup are logged but don't block opencode
+- **Graceful fallback** — network errors at startup are logged (with `LLAMASWAP_DEBUG` on) but don't block opencode
 - **Actionable config errors** — a deterministic misconfiguration (e.g. `LLAMASWAP_URL` without a scheme) fails the plugin load with a clear message in the plugin status and server log, because V2 swallows plugin `console` output
 
 ## Requirements
@@ -51,6 +51,7 @@ precedence), so you can keep your URL and API key there.
 | `LLAMASWAP_URL` (or `LLAMA_SWAP_URL`) | `http://localhost:8090` | Base URL of your llama-swap instance, with or without the `/v1` suffix |
 | `LLAMASWAP_API_KEY` (or `LLAMA_SWAP_API_KEY`) | — | API key sent as `Authorization: Bearer <key>` (needed when the instance has auth enabled) |
 | `LLAMASWAP_PROVIDER` | `llama.cpp` | opencode provider name to register models under |
+| `LLAMASWAP_DEBUG` (or `LLAMA_SWAP_DEBUG`) | off | Set to `1`/`true`/`yes`/`on` to write setup diagnostics (resolved config, provider branch, effective `baseURL`, registered models) to `<data>/opencode/log/llamaswap.log`, next to `opencode.log`; off by default, then nothing is written |
 
 If you define the provider yourself in `opencode.json(c)`, your definition always wins: the plugin only adds the models you didn't define and never touches your provider settings.
 

@@ -144,11 +144,20 @@ function authHeaders(): Record<string, string> {
 
 // --- diagnostics log ---------------------------------------------------------
 
-// opencode swallows plugin console output: console.log/error reach neither the
-// terminal nor opencode.log (verified on v2.6.4, even with --log-level debug),
-// so every diagnostic line is also appended to a file of its own, right next
-// to opencode.log: <data dir>/opencode/log/llamaswap.log
+// Diagnostics are opt-in: LLAMASWAP_DEBUG (or LLAMA_SWAP_DEBUG) must be set to
+// a truthy value (1, true, yes, on) — in the environment or the .env — or
+// nothing is written to console or to llamaswap.log. opencode swallows plugin
+// console output: console.log/error reach neither the terminal nor
+// opencode.log (verified on v2.6.4, even with --log-level debug), so when
+// enabled every diagnostic line is also appended to a file of its own, right
+// next to opencode.log: <data dir>/opencode/log/llamaswap.log
 // (~/.local/share/opencode/log/llamaswap.log, or $XDG_DATA_HOME/opencode/log/).
+function logEnabled(): boolean {
+  const value = envFirst("LLAMASWAP_DEBUG", "LLAMA_SWAP_DEBUG")
+  if (value === undefined) return false
+  return !["0", "false", "no", "off"].includes(value.toLowerCase())
+}
+
 function logDir(): string {
   const dataDir =
     process.env.XDG_DATA_HOME || join(homedir(), ".local", "share")
@@ -161,6 +170,7 @@ function logFile(): string {
 
 // Truncated on every plugin setup, so the file always describes the latest run.
 function startLog(): void {
+  if (!logEnabled()) return
   try {
     mkdirSync(logDir(), { recursive: true })
     writeFileSync(logFile(), "")
@@ -170,6 +180,7 @@ function startLog(): void {
 }
 
 function logLine(message: string): void {
+  if (!logEnabled()) return
   const line = `${new Date().toISOString()} [llamaswap] ${message}\n`
   console.log(line.trimEnd())
   try {
@@ -401,11 +412,13 @@ export default Plugin.define({
       `config: url=${serverURL()} provider="${providerName()}" apiKey=${envFirst("LLAMASWAP_API_KEY", "LLAMA_SWAP_API_KEY") ? "set" : "none"}`,
     )
 
-    const manual = findManualProvider(providerName())
-    if (manual) {
-      logLine(
-        `WARNING: config file ${manual.path} defines provider "${providerName()}"${manual.baseURL ? ` with baseURL=${manual.baseURL}` : " without a baseURL"} — its endpoint overrides the plugin's, messages are sent there`,
-      )
+    if (logEnabled()) {
+      const manual = findManualProvider(providerName())
+      if (manual) {
+        logLine(
+          `WARNING: config file ${manual.path} defines provider "${providerName()}"${manual.baseURL ? ` with baseURL=${manual.baseURL}` : " without a baseURL"} — its endpoint overrides the plugin's, messages are sent there`,
+        )
+      }
     }
 
     let data: { data: LlamaSwapModel[] }
