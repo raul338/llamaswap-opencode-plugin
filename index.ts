@@ -16,7 +16,14 @@
  */
 
 import { Plugin, Provider, Model } from "@opencode/plugin"
-import { readFileSync } from "node:fs"
+import {
+  appendFileSync,
+  mkdirSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs"
+import { homedir } from "node:os"
+import { join } from "node:path"
 
 const FETCH_TIMEOUT = 5000
 const DEFAULT_OUTPUT_LIMIT = 65536
@@ -135,6 +142,81 @@ function authHeaders(): Record<string, string> {
   return key ? { Authorization: `Bearer ${key}` } : {}
 }
 
+// --- diagnostics log ---------------------------------------------------------
+
+// opencode swallows plugin console output: console.log/error reach neither the
+// terminal nor opencode.log (verified on v2.6.4, even with --log-level debug),
+// so every diagnostic line is also appended to a file of its own, right next
+// to opencode.log: <data dir>/opencode/log/llamaswap.log
+// (~/.local/share/opencode/log/llamaswap.log, or $XDG_DATA_HOME/opencode/log/).
+function logDir(): string {
+  const dataDir =
+    process.env.XDG_DATA_HOME || join(homedir(), ".local", "share")
+  return join(dataDir, "opencode", "log")
+}
+
+function logFile(): string {
+  return join(logDir(), "llamaswap.log")
+}
+
+// Truncated on every plugin setup, so the file always describes the latest run.
+function startLog(): void {
+  try {
+    mkdirSync(logDir(), { recursive: true })
+    writeFileSync(logFile(), "")
+  } catch {
+    // diagnostics must never break the plugin
+  }
+}
+
+function logLine(message: string): void {
+  const line = `${new Date().toISOString()} [llamaswap] ${message}\n`
+  console.log(line.trimEnd())
+  try {
+    mkdirSync(logDir(), { recursive: true })
+    appendFileSync(logFile(), line)
+  } catch {
+    // diagnostics must never break the plugin
+  }
+}
+
+// The plugin editor does NOT see providers defined in the user's config file:
+// editor.get() returns undefined for them, the plugin bootstraps its own
+// provider, and the config's options end up overriding it anyway (verified on
+// v2.6.4: a config baseURL without /v1 makes message sends 404 while
+// /v1/models still loads). So check the config files directly to log which
+// endpoint messages will really use.
+function configCandidates(): string[] {
+  const paths: string[] = []
+  if (process.env.OPENCODE_CONFIG) paths.push(process.env.OPENCODE_CONFIG)
+  const configDir = process.env.XDG_CONFIG_HOME || join(homedir(), ".config")
+  paths.push(join(configDir, "opencode", "opencode.json"))
+  paths.push(join(configDir, "opencode", "opencode.jsonc"))
+  paths.push(join(process.cwd(), "opencode.json"))
+  paths.push(join(process.cwd(), "opencode.jsonc"))
+  return paths
+}
+
+function findManualProvider(
+  provider: string,
+): { path: string; baseURL?: string } | undefined {
+  for (const path of configCandidates()) {
+    let cfg: any
+    try {
+      cfg = JSON.parse(readFileSync(path, "utf8"))
+    } catch {
+      continue // missing file or jsonc with comments: best effort only
+    }
+    const entry = cfg?.provider?.[provider]
+    if (entry === undefined) continue
+    return {
+      path,
+      baseURL: entry?.options?.baseURL ?? entry?.settings?.baseURL,
+    }
+  }
+  return undefined
+}
+
 async function fetchJSON<T>(
   path: string,
   signal?: AbortSignal,
@@ -240,6 +322,7 @@ export default Plugin.define({
   id: "llamaswap",
   async setup(ctx) {
     loadDotEnv()
+    startLog()
 
     await ctx.tool.transform((editor) => {
       editor.add({
@@ -314,15 +397,28 @@ export default Plugin.define({
     // in the server log. Transient network errors stay graceful below.
     validServerURL()
 
+    logLine(
+      `config: url=${serverURL()} provider="${providerName()}" apiKey=${envFirst("LLAMASWAP_API_KEY", "LLAMA_SWAP_API_KEY") ? "set" : "none"}`,
+    )
+
+    const manual = findManualProvider(providerName())
+    if (manual) {
+      logLine(
+        `WARNING: config file ${manual.path} defines provider "${providerName()}"${manual.baseURL ? ` with baseURL=${manual.baseURL}` : " without a baseURL"} — its endpoint overrides the plugin's, messages are sent there`,
+      )
+    }
+
     let data: { data: LlamaSwapModel[] }
     try {
       data = await fetchJSON<{ data: LlamaSwapModel[] }>("/v1/models")
     } catch (err) {
-      console.error(
-        `[llamaswap] Failed to fetch models from ${serverURL()}: ${err}`,
-      )
+      logLine(`Failed to fetch models from ${serverURL()}: ${err}`)
       return
     }
+
+    logLine(
+      `fetched ${data.data.length} models from ${serverURL()}/v1/models`,
+    )
 
     await ctx.provider.transform((editor) => {
       const providerID = Provider.ID.make(providerName())
@@ -345,6 +441,9 @@ export default Plugin.define({
           },
           models: infos,
         })
+        logLine(
+          `provider "${providerName()}" not found in the plugin editor; created it with baseURL=${serverURL()}/v1 (chat completions: ${serverURL()}/v1/chat/completions)`,
+        )
       } else {
         // Manual provider definitions win: keep its settings untouched and
         // only add the models it does not define yet.
@@ -356,10 +455,22 @@ export default Plugin.define({
             ...missing,
           ])
         }
+        // Chat requests use the manual definition's endpoint, not
+        // LLAMASWAP_URL — log which one it is. A wrong or missing baseURL
+        // here is the classic cause of a 404 when sending a message while
+        // /v1/models still loads fine. The record shape is not fully typed
+        // by the SDK, so probe both known field names.
+        const record = existing as unknown as Record<string, any>
+        const info = record.info ?? record.provider
+        const baseURL =
+          info?.settings?.baseURL ?? info?.options?.baseURL
+        logLine(
+          `provider "${providerName()}" already exists in the config; keeping its settings. Messages go to its endpoint (baseURL=${baseURL ?? "not found in provider record"}), not to ${serverURL()}/v1 — a wrong or missing baseURL here is the classic cause of a 404 when sending a message while /v1/models still loads`,
+        )
       }
 
-      console.log(
-        `[llamaswap] registered models under provider "${providerName()}" from ${serverURL()}`,
+      logLine(
+        `registered ${infos.length} models under provider "${providerName()}" from ${serverURL()}: ${infos.map((info) => info.id).join(", ")}`,
       )
     })
   },

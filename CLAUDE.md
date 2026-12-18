@@ -19,10 +19,12 @@ env -u OPENCODE_CONFIG -u OPENCODE_PASSWORD -u OPENCODE_SERVER_PASSWORD -u OPENC
   XDG_CONFIG_HOME=/tmp/opencode/plugin-test/xdg XDG_DATA_HOME=/tmp/opencode/plugin-test/data \
   XDG_STATE_HOME=/tmp/opencode/plugin-test/state XDG_RUNTIME_DIR=/tmp/opencode/plugin-test/runtime \
   OPENCODE_CONFIG=/tmp/opencode/plugin-test/opencode.json \
-  timeout 120 opencode run --standalone --model "<provider>/Qwen4-35B-A3B" "responde: ok"
+  timeout 120 ~/.opencode/bin/opencode run --standalone --model "llama-swap/Qwen 4 35B-A3B" "responde: ok"
 ```
 
-The test config registers `"plugins": ["file:///home/raul/repos/personal/llamaswap-opencode-plugin"]`. `Qwen4-35B-A3B` is already loaded on the test instance, so runs are safe; plugin `console.log/error` output lands in the isolated data dir log (`<data>/opencode/log/opencode.log`).
+The test config registers `"plugins": ["file:///home/raul/repos/personal/llamaswap-opencode-plugin"]`. Model IDs on the test instance change when its config changes (currently `Qwen 4 35B-A3B`, loaded, so runs are safe — check with the `llamaswap_models` tool if a model comes back unavailable). `opencode` on PATH may be the V1 CLI (no `--standalone`, cannot run V2 plugins) — use the V2 binary at `~/.opencode/bin/opencode`.
+
+The plugin writes its diagnostics to `<data>/opencode/log/llamaswap.log` (next to `opencode.log`): opencode swallows plugin `console.*` entirely — it reaches neither the terminal nor `opencode.log`, not even with `--print-logs --log-level debug` (verified on v2.6.4) — so the plugin appends each diagnostic line to that file itself (truncated at every setup, `XDG_DATA_HOME`-aware).
 
 ## Key Constants
 
@@ -34,9 +36,10 @@ The test config registers `"plugins": ["file:///home/raul/repos/personal/llamasw
 
 - **`setup` (V2)**: loads `.env`, registers the three tools via `ctx.tool.transform` (JSON-schema `input`, executors return `{ content }` and honor `context.signal`), fetches `/v1/models` (graceful on errors), then registers the provider via `ctx.provider.transform`:
   - provider missing → `editor.add` with `Provider.Info.empty` + `activation: "enabled"` + `package: "@opencode/ai/providers/openai-compatible"` + `settings.baseURL` = URL + `/v1` + `headers.Authorization` Bearer when a key is set (a provider with models but no endpoint fails every request with `"undefined/chat/completions" cannot be parsed as a URL`).
-  - an unparseable `LLAMASWAP_URL` throws during setup so the reason surfaces in the plugin status (`opencode api get /api/plugin`, TUI) and the server log — V2 swallows plugin `console.*`, so console logging is best-effort only.
-  - provider present (manual) → settings untouched; only missing models appended via `editor.models.set` with the captured existing inventory.
+  - an unparseable `LLAMASWAP_URL` throws during setup so the reason surfaces in the plugin status (`opencode api get /api/plugin`, TUI) and the server log — V2 swallows plugin `console.*`, so console logging is best-effort only and the real diagnostics go to `llamaswap.log` (see below).
+  - provider present (manual) → settings untouched; only missing models appended via `editor.models.set` with the captured existing inventory. Caveat (verified on v2.6.4): `editor.get()` did NOT see config-defined providers (returned undefined), and the config's `options` override the bootstrapped provider's settings anyway — a manual `baseURL` without `/v1` makes every message send 404 (`/chat/completions` instead of `/v1/chat/completions`) while `/v1/models` still loads. That is why setup also reads the config files (`OPENCODE_CONFIG`, `$XDG_CONFIG_HOME/opencode/opencode.json(c)`, cwd) and logs a WARNING with the provider's configured `baseURL`.
   - Context limit priority: top-level `context_length` > `context_window` > `meta.n_ctx` > 32768 — llama-swap fills those from the model's `capabilities.context` config or auto-discovers them from the loaded model. Capability mapping: `capabilities.function_calling` → `capabilities.tools`, `capabilities.vision` (or `architecture.input_modalities` containing `image`) → `"image"` in `capabilities.input`; the V2 schema has no reasoning capability, so manual `meta.llamaswap.thinking` is not mapped. All entries are injected (models, aliases, selectors, peers); models already in config are skipped (manual overrides win).
+- **Diagnostics log** (`llamaswap.log`, one line per event, truncated at every setup): resolved config (`url`, `provider`, `apiKey=set|none` — never the key), a WARNING when a config file defines the same provider (with its `baseURL` — the endpoint messages really go to), models fetched, the provider branch taken with its effective `baseURL`, and the registered model IDs. Written to `<data>/opencode/log/llamaswap.log` via `logLine()`; added to debug "model list loads but sending a message 404s".
 - **Tools**: `llamaswap_models` (list all with loaded/unloaded status from `status.value`), `llamaswap_status` (`/running`, formatted: state + TTL, never the `cmd` blob), `llamaswap_unload` (`/unload` GET endpoint)
 
 ## Constraints
